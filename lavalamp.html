@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Three.js Lava Lamp</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: #05050a;
+    overflow: hidden;
+  }
+  #app {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    background: #05050a;
+  }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js"
+  }
+}
+</script>
+</head>
+<body>
+<div id="app"></div>
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- Renderer ----------
+const RENDER_SCALE = 0.75;
+const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+renderer.setClearColor(0x05050a, 1);
+document.getElementById('app').appendChild(renderer.domElement);
+
+// ---------- Scene (fullscreen quad) ----------
+const scene = new THREE.Scene();
+const camera = new THREE.Camera();
+
+const uniforms = {
+  u_time:       { value: 0 },
+  u_resolution: { value: new THREE.Vector2(1, 1) },
+  u_mouse:      { value: new THREE.Vector2(0.5, 0.5) },
+  u_zoom:       { value: 1.0 }
+};
+
+const vertexShader = `
+  void main(){
+    gl_Position = vec4(position.xy, 0.0, 1.0);
+  }
+`;
+
+const fragmentShader = `
+uniform float u_time;
+uniform vec2  u_resolution;
+uniform vec2  u_mouse;
+uniform float u_zoom;
+
+#define PI 3.14159265359
+#define NUM_BLOBS 7
+
+float hash(float n){ return fract(sin(n) * 43758.5453123); }
+float hash21(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+
+// ---- Dark background with subtle nebula ----
+vec3 background(vec3 rd){
+  float t = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
+  vec3 col = mix(vec3(0.010, 0.010, 0.018), vec3(0.045, 0.035, 0.060), t);
+  float n = hash21(floor(rd.xy * 180.0));
+  col += vec3(0.02, 0.015, 0.04) * n * 0.12;
+  return col;
+}
+
+// ---- Capped cone SDF (iq) for base / cap / knob ----
+float sdCappedCone(vec3 p, float h, float r1, float r2){
+  vec2 q = vec2(length(p.xz), p.y);
+  vec2 k1 = vec2(r2, h);
+  vec2 k2 = vec2(r2 - r1, 2.0 * h);
+  vec2 ca = vec2(q.x - min(q.x, (q.y < 0.0) ? r1 : r2), abs(q.y) - h);
+  vec2 cb = q - k1 + k2 * clamp(dot(k1 - q, k2) / dot(k2, k2), 0.0, 1.0);
+  float s = (cb.x < 0.0 && ca.y < 0.0) ? -1.0 : 1.0;
+  return s * sqrt(min(dot(ca, ca), dot(cb, cb)));
+}
+
+float solidsSDF(vec3 p){
+  float base = sdCappedCone(p - vec3(0.0, -1.85, 0.0), 0.36, 1.26, 1.00);
+  float cap  = sdCappedCone(p - vec3(0.0,  2.18, 0.0), 0.38, 1.00, 0.58);
+  float knob = sdCappedCone(p - vec3(0.0,  2.62, 0.0), 0.12, 0.30, 0.22);
+  return min(min(base, cap), knob);
+}
+
+// ---- Metaball field + analytic gradient (single loop, efficient) ----
+void lavaFG(vec3 p, float t, out float f, out vec3 grad){
+  f = 0.0;
+  grad = vec3(0.0);
+  for(int i = 0; i < NUM_BLOBS; i++){
+    float fi  = float(i);
+    float spd = 0.22 + hash(fi * 1.3) * 0.33;
+    float ph  = hash(fi * 2.1) * 6.2831;
+    float yc  = sin(t * spd + ph) * 0.5 + 0.5;          // 0..1
+    float y   = mix(-1.35, 1.75, smoothstep(0.0, 1.0, yc)); // ease near ends
+    float wx  = sin(t * 0.8 + ph) * 0.11;
+    float wz  = cos(t * 0.7 + ph * 1.3) * 0.11;
+    vec3  c   = vec3(wx, y, wz);
+    float r   = 0.30 + hash(fi * 3.7) * 0.16;
+    vec3  pc  = p - c;
+    float d2  = dot(pc, pc) + 0.0009;
+    float r2  = r * r;
+    float inv = r2 / d2;
+    f    += inv;
+    grad += -2.0 * inv * pc / d2;                        // d(r2/d2)/dp
+  }
+  // bottom pool (lava gathers at base)
+  vec3 cb  = vec3(0.0, -1.72, 0.0);
+  vec3 pcb = p - cb; float d2b = dot(pcb, pcb) + 0.002; float invb = (0.95 * 0.95) / d2b;
+  f += invb; grad += -2.0 * invb * pcb / d2b;
+  // top pool (smaller)
+  vec3 ct  = vec3(0.0, 1.88, 0.0);
+  vec3 pct = p - ct; float d2t = dot(pct, pct) + 0.002; float invt = (0.55 * 0.55) / d2t;
+  f += invt; grad += -2.0 * invt * pct / d2t;
+}
+
+// returns vec2(distanceEstimate, materialID)  (2 = metal, 3 = lava)
+vec2 map(vec3 p, float t){
+  float s = solidsSDF(p);
+  float f; vec3 g;
+  lavaFG(p, t, f, g);
+  float lava = (1.0 - f) / max(length(g), 1e-4);
+  if(s < lava) return vec2(s, 2.0);
+  return vec2(lava, 3.0);
+}
+
+vec3 calcNormalSolids(vec3 p){
+  vec2 e = vec2(1.0, -1.0) * 0.0008;
+  return normalize(
+    e.xyy * solidsSDF(p + e.xyy) +
+    e.yyx * solidsSDF(p + e.yyx) +
+    e.yxy * solidsSDF(p + e.yxy) +
+    e.xxx * solidsSDF(p + e.xxx)
+  );
+}
+
+float fresnel(vec3 n, vec3 rd, float ior){
+  float cosi = clamp(dot(-rd, n), -1.0, 1.0);
+  float etai = 1.0, etat = ior;
+  if(cosi < 0.0){ float tmp = etai; etai = etat; etat = tmp; cosi = -cosi; n = -n; }
+  float sint = etai / etat * sqrt(max(0.0, 1.0 - cosi * cosi));
+  if(sint > 1.0) return 1.0;
+  float cost = sqrt(max(0.0, 1.0 - sint * sint));
+  float Rs = ((etat * cosi) - (etai * cost)) / ((etat * cosi) + (etai * cost));
+  float Rp = ((etai * cosi) - (etat * cost)) / ((etai * cosi) + (etat * cost));
+  return 0.5 * (Rs * Rs + Rp * Rp);
+}
+
+// ---- Glowing lava shading: height-based hot palette + fresnel rim + inner glow ----
+vec3 shadeLava(vec3 p, vec3 rd, float t){
+  float f; vec3 g;
+  lavaFG(p, t, f, g);
+  vec3 n = -normalize(g);
+  vec3 v = -rd;
+  float h = clamp((p.y + 1.5) / 3.3, 0.0, 1.0);
+  vec3 cBot = vec3(1.0, 0.32, 0.05);   // hot orange
+  vec3 cTop = vec3(1.0, 0.18, 0.48);   // hot pink
+  vec3 base = mix(cBot, cTop, h);
+  float fres = pow(1.0 - max(0.0, dot(n, v)), 3.0);
+  float core = 0.55 + 0.45 * sin(p.y * 2.5 + t * 1.8);
+  vec3 col = base * (0.55 + 0.6 * fres);
+  col += base * core * 0.30;
+  col += fres * vec3(1.0, 0.5, 0.2) * 0.9;
+  vec3 ld = normalize(vec3(0.6, 0.8, 0.5));
+  vec3 hh = normalize(ld + v);
+  col += pow(max(0.0, dot(n, hh)), 28.0) * vec3(1.0, 0.9, 0.8) * 0.6;
+  col *= 1.5;
+  return col;
+}
+
+// ---- Sleek dark metal for base / cap ----
+vec3 shadeMetal(vec3 p, vec3 rd){
+  vec3 n = calcNormalSolids(p);
+  vec3 v = -rd;
+  vec3 refl = reflect(rd, n);
+  vec3 env = background(refl);
+  float fres = pow(1.0 - max(0.0, dot(n, v)), 4.0);
+  vec3 baseCol = mix(vec3(0.10, 0.09, 0.10), vec3(0.18, 0.16, 0.17), n.y * 0.5 + 0.5);
+  vec3 col = mix(baseCol * 0.4, env, 0.35);
+  col += fres * vec3(1.0, 0.45, 0.25) * 0.4;
+  vec3 ld = normalize(vec3(0.5, 0.9, 0.4));
+  vec3 hh = normalize(ld + v);
+  col += pow(max(0.0, dot(n, hh)), 40.0) * vec3(1.0) * 0.9;
+  return col;
+}
+
+// ---- Analytic glass cylinder (curved side) ----
+bool intersectCylSide(vec3 ro, vec3 rd, float R, float yBot, float yTop,
+                     out float tEnter, out float tExit, out vec3 nEnter, out vec3 nExit){
+  float a = dot(rd.xz, rd.xz);
+  if(a < 1e-7) return false;
+  float b = 2.0 * dot(ro.xz, rd.xz);
+  float c = dot(ro.xz, ro.xz) - R * R;
+  float disc = b * b - 4.0 * a * c;
+  if(disc < 0.0) return false;
+  float sq = sqrt(disc);
+  float t1 = (-b - sq) / (2.0 * a);
+  float t2 = (-b + sq) / (2.0 * a);
+  vec3 p1 = ro + t1 * rd;
+  vec3 p2 = ro + t2 * rd;
+  tEnter = t1; tExit = t2;
+  nEnter = vec3(p1.x, 0.0, p1.z) / R;
+  nExit  = vec3(p2.x, 0.0, p2.z) / R;
+  return true;
+}
+
+vec3 ACESFilm(vec3 x){
+  float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
+  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+void main(){
+  vec2 uv = (gl_FragCoord.xy - 0.5 * u_resolution) / u_resolution.y;
+
+  // camera: gentle auto-orbit + mouse offset + wheel zoom
+  float ang   = u_time * 0.08 + (u_mouse.x - 0.5) * 1.8;
+  float camH  = 0.25 + clamp((u_mouse.y - 0.5) * 1.6, -0.9, 0.9);
+  float camR  = 6.2 * clamp(u_zoom, 0.45, 3.5);
+  vec3 camPos   = vec3(sin(ang) * camR, camH, cos(ang) * camR);
+  vec3 camTarget = vec3(0.0, 0.15, 0.0);
+  vec3 fwd   = normalize(camTarget - camPos);
+  vec3 right = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)));
+  vec3 up    = cross(right, fwd);
+  float focal = 1.5;
+  vec3 rd = normalize(right * uv.x + up * uv.y + fwd * focal);
+  vec3 ro = camPos;
+
+  vec3 col = background(rd);
+
+  // ---- Sphere-trace the scene (lava + metal), step-clamped for safety ----
+  float tmax = 12.0;
+  float tt = 0.0;
+  float prevT = 0.0;
+  bool hit = false;
+  float mat = -1.0;
+  for(int i = 0; i < 150; i++){
+    vec2 res = map(ro + tt * rd, u_time);
+    float d = res.x;
+    if(d < 0.0008){ hit = true; mat = res.y; break; }
+    prevT = tt;
+    tt += min(d, 0.25) * 0.9;
+    if(tt > tmax) break;
+  }
+  if(hit){
+    float lo = prevT, hi = tt;
+    for(int j = 0; j < 6; j++){
+      float m = 0.5 * (lo + hi);
+      if(map(ro + m * rd, u_time).x < 0.0) hi = m; else lo = m;
+    }
+    tt = 0.5 * (lo + hi);
+    mat = map(ro + tt * rd, u_time).y;
+  }
+
+  vec3 sceneCol = col;
+  if(hit){
+    vec3 p = ro + tt * rd;
+    if(mat > 2.5)      sceneCol = shadeLava(p, rd, u_time);
+    else if(mat > 1.5) sceneCol = shadeMetal(p, rd);
+  }
+
+  // ---- Glass cylinder overlay (fresnel + refraction + spec) ----
+  float gEnter, gExit; vec3 nEnter, nExit;
+  bool glassHit = intersectCylSide(ro, rd, 1.03, -1.49, 1.80, gEnter, gExit, nEnter, nExit);
+  if(glassHit && gEnter > 0.0){
+    vec3 pEnter = ro + gEnter * rd;
+    if(pEnter.y > -1.49 && pEnter.y < 1.80){
+      if(!hit || gEnter < tt){
+        vec3 n = nEnter;
+        vec3 behind;
+        if(!hit){
+          vec3 refr = refract(rd, n, 1.0 / 1.5);
+          behind = background(refr);
+        } else {
+          behind = sceneCol;
+        }
+        float fr = fresnel(n, rd, 1.5);
+        vec3 glassTint = vec3(0.04, 0.05, 0.07);
+        vec3 ld = normalize(vec3(0.5, 0.85, 0.4));
+        vec3 hvec = normalize(ld + (-rd));
+        float spec = pow(max(0.0, dot(n, hvec)), 40.0);
+        float rim  = pow(1.0 - max(0.0, dot(-rd, n)), 3.0);
+        sceneCol = mix(behind, glassTint, fr * 0.6);
+        sceneCol += spec * vec3(1.0, 0.95, 0.9) * 0.7;
+        sceneCol += rim  * vec3(1.0, 0.55, 0.3) * 0.18;
+      }
+    }
+  }
+
+  col = sceneCol;
+
+  // ambient warm halo around the lamp
+  float rr = length(uv);
+  col += exp(-rr * rr * 2.2) * vec3(1.0, 0.42, 0.18) * 0.10;
+
+  // tone map + gamma
+  col = ACESFilm(col);
+  col = pow(col, vec3(1.0 / 2.2));
+  gl_FragColor = vec4(col, 1.0);
+}
+`;
+
+const material = new THREE.ShaderMaterial({
+  uniforms,
+  vertexShader,
+  fragmentShader,
+  depthTest: false,
+  depthWrite: false
+});
+
+const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
+quad.frustumCulled = false;
+scene.add(quad);
+
+// ---------- Resize ----------
+function resize(){
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  const rw = Math.max(1, Math.floor(w * RENDER_SCALE));
+  const rh = Math.max(1, Math.floor(h * RENDER_SCALE));
+  renderer.setSize(rw, rh, false);
+  renderer.domElement.style.width  = w + 'px';
+  renderer.domElement.style.height = h + 'px';
+  uniforms.u_resolution.value.set(renderer.domElement.width, renderer.domElement.height);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------- Mouse interaction ----------
+const target = new THREE.Vector2(0.5, 0.5);
+let targetZoom = 1.0;
+window.addEventListener('pointermove', (e) => {
+  target.set(e.clientX / window.innerWidth, 1.0 - e.clientY / window.innerHeight);
+}, { passive: true });
+
+// wheel zoom (scroll up = zoom in, scroll down = zoom out)
+window.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const factor = Math.exp(e.deltaY * 0.0012);
+  targetZoom = Math.min(3.5, Math.max(0.45, targetZoom * factor));
+}, { passive: false });
+
+// pinch zoom (touch)
+let pinchDist = 0;
+window.addEventListener('touchstart', (e) => {
+  if(e.touches.length === 2){
+    const dx = e.touches[0].clientX - e.touches[1].clientX;
+    const dy = e.touches[0].clientY - e.touches[1].clientY;
+    pinchDist = Math.hypot(dx, dy);
+  }
+}, { passive: true });
+window.addEventListener('touchmove', (e) => {
+  if(e.touches.length === 2){
+    const dx = e.touches[0].clientX - e.touches[1].clientX;
+    const dy = e.touches[0].clientY - e.touches[1].clientY;
+    const d = Math.hypot(dx, dy);
+    if(pinchDist > 0){
+      const factor = pinchDist / d;
+      targetZoom = Math.min(3.5, Math.max(0.45, targetZoom * factor));
+    }
+    pinchDist = d;
+  }
+}, { passive: true });
+
+// double-click resets zoom
+window.addEventListener('dblclick', () => { targetZoom = 1.0; });
+
+// ---------- Animation loop ----------
+const clock = new THREE.Clock();
+function animate(){
+  requestAnimationFrame(animate);
+  uniforms.u_time.value = clock.getElapsedTime();
+  uniforms.u_mouse.value.lerp(target, 0.06);
+  uniforms.u_zoom.value += (targetZoom - uniforms.u_zoom.value) * 0.12;
+  renderer.render(scene, camera);
+}
+animate();
+</script>
+</body>
+</html>

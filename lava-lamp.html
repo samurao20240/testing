@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>3D Lava Lamp</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #0a0a0a;
+    overflow: hidden;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    height: 100vh;
+    font-family: sans-serif;
+  }
+  canvas { display: block; }
+  #info {
+    position: absolute;
+    bottom: 18px;
+    width: 100%;
+    text-align: center;
+    color: rgba(255,255,255,0.25);
+    font-size: 12px;
+    pointer-events: none;
+    letter-spacing: 1px;
+  }
+</style>
+</head>
+<body>
+<div id="info">click &amp; drag to orbit · scroll to zoom</div>
+
+<script type="x-shader/x-vertex" id="vtx">
+  varying vec2 vUv;
+  void main(){
+    vUv = uv;
+    gl_Position = vec4(position,1.0);
+  }
+</script>
+
+<script type="x-shader/x-fragment" id="frag">
+  precision highp float;
+  uniform vec2  uRes;
+  uniform float uTime;
+  uniform vec2  uMouse;
+
+  const int   MAX_STEPS = 80;
+  const float MAX_DIST  = 80.0;
+  const float PI = 3.14159265;
+  const float LAMP_RADIUS = 2.6;
+  const float LAMP_HEIGHT = 9.0;
+  const float LAMP_BOTTOM = -4.5;
+  const float LAMP_TOP    =  4.5;
+  const float GLASS_THICK = 0.15;
+  const float BASE_RADIUS = 3.0;
+  const float BASE_HEIGHT = 1.8;
+  const float CAP_RADIUS  = 1.6;
+  const float CAP_HEIGHT  = 1.2;
+
+  float smin(float a, float b, float k){
+    float h = clamp(0.5 + 0.5*(b-a)/k, 0.0, 1.0);
+    return mix(b,a,h) - k*h*(1.0-h);
+  }
+
+  mat2 rot2(float a){
+    float c=cos(a), s=sin(a);
+    return mat2(c,-s,s,c);
+  }
+
+  float bulbRadius(float h){
+    float t = (h - LAMP_BOTTOM) / LAMP_HEIGHT;
+    t = clamp(t, 0.0, 1.0);
+    float r = LAMP_RADIUS * (0.3 + 0.7 * sin(t * PI));
+    float topTaper = smoothstep(LAMP_TOP - 1.0, LAMP_TOP, h);
+    r = mix(r, CAP_RADIUS * 0.85, topTaper);
+    float botTaper = smoothstep(LAMP_BOTTOM + 1.2, LAMP_BOTTOM, h);
+    r = mix(r, BASE_RADIUS * 0.75, botTaper);
+    return r;
+  }
+
+  vec4 sceneSDF(vec3 p){
+    float r = length(p.xz);
+    float h = p.y;
+
+    float targetR = bulbRadius(h);
+
+    float glassOuter = r - targetR;
+    float glassInner = r - (targetR - GLASS_THICK);
+
+    float capY = LAMP_TOP + CAP_HEIGHT;
+    float capDist = max(abs(h - LAMP_TOP - CAP_HEIGHT*0.5) - CAP_HEIGHT*0.5,
+                        r - mix(CAP_RADIUS*0.85, CAP_RADIUS, clamp((h - LAMP_TOP)/CAP_HEIGHT, 0.0, 1.0)));
+
+    float baseDist = max(abs(h - LAMP_BOTTOM - BASE_HEIGHT*0.5) - BASE_HEIGHT*0.5,
+                         r - BASE_RADIUS);
+
+    float glass = max(glassOuter, -glassInner);
+    glass = max(glass, max(LAMP_BOTTOM - h, h - LAMP_TOP));
+
+    float liquidInner = glassInner;
+    liquidInner = max(liquidInner, max(LAMP_BOTTOM - h, h - LAMP_TOP));
+
+    float metalBase = baseDist;
+    float metalCap  = max(capDist, 0.0);
+    metalCap = max(metalCap, -(h - LAMP_TOP));
+
+    float blobs = 1e10;
+    for(int i = 0; i < 8; i++){
+      float fi = float(i);
+      float speed = 0.4 + 0.15*fi;
+      float yOff = sin(uTime * speed + fi * 1.7) * 3.0;
+      float xOff = sin(uTime * 0.3 + fi * 2.3) * 0.8;
+      float zOff = cos(uTime * 0.25 + fi * 1.9) * 0.8;
+      vec3 bp = vec3(xOff, yOff, zOff);
+
+      float rad = 0.55 + 0.25*sin(uTime*0.6 + fi*1.1);
+
+      float distFromCenter = length(bp.xz);
+      float maxR = targetR - GLASS_THICK - 0.3;
+      if(distFromCenter > maxR){
+        bp.xz *= maxR / distFromCenter;
+      }
+      bp.y = clamp(bp.y, LAMP_BOTTOM + 0.5, LAMP_TOP - 0.5);
+
+      vec3 sp = p - bp;
+      sp.y *= 0.6;
+      float d = length(sp) - rad;
+
+      blobs = smin(blobs, d, 0.9);
+    }
+
+    float mat = 0.0;
+    float dist = 1e10;
+
+    if(metalBase < dist){ dist = metalBase; mat = 4.0; }
+    if(metalCap < dist){ dist = metalCap; mat = 5.0; }
+    if(glass < dist){ dist = glass; mat = 1.0; }
+    if(blobs < dist){ dist = blobs; mat = 2.0; }
+
+    return vec4(dist, mat, 0.0, 0.0);
+  }
+
+  vec3 calcNormal(vec3 p){
+    vec2 e = vec2(0.001, 0.0);
+    return normalize(vec3(
+      sceneSDF(p+e.xyy).x - sceneSDF(p-e.xyy).x,
+      sceneSDF(p+e.yxy).x - sceneSDF(p-e.yxy).x,
+      sceneSDF(p+e.yyx).x - sceneSDF(p-e.yyx).x
+    ));
+  }
+
+  float softShadow(vec3 ro, vec3 rd, float mint, float maxt, float k){
+    float res = 1.0;
+    float t = mint;
+    for(int i = 0; i < 32; i++){
+      float h = sceneSDF(ro + rd*t).x;
+      if(h < 0.001) return 0.0;
+      res = min(res, k*h/t);
+      t += clamp(h, 0.02, 0.5);
+      if(t > maxt) break;
+    }
+    return clamp(res, 0.0, 1.0);
+  }
+
+  void main(){
+    vec2 uv = (gl_FragCoord.xy - 0.5*uRes) / uRes.y;
+
+    float camDist = 12.0;
+    float camAngleX = 0.3;
+    float camAngleY = uTime * 0.1;
+
+    camAngleY += uMouse.x * 0.5;
+    camAngleX += uMouse.y * 0.3;
+    camAngleX = clamp(camAngleX, -0.8, 1.2);
+
+    vec3 camPos = vec3(
+      sin(camAngleY) * camDist,
+      sin(camAngleX) * camDist * 0.4 + 2.0,
+      cos(camAngleY) * camDist
+    );
+    vec3 target = vec3(0.0, 1.0, 0.0);
+    vec3 fwd = normalize(target - camPos);
+    vec3 right = normalize(cross(fwd, vec3(0,1,0)));
+    vec3 up = cross(right, fwd);
+    vec3 rd = normalize(fwd + uv.x*right + uv.y*up);
+
+    float t = 0.0;
+    float mat = 0.0;
+    vec3 p;
+    bool hit = false;
+    for(int i = 0; i < MAX_STEPS; i++){
+      p = camPos + rd * t;
+      vec4 res = sceneSDF(p);
+      if(res.x < 0.001){
+        mat = res.y;
+        hit = true;
+        break;
+      }
+      t += res.x;
+      if(t > MAX_DIST) break;
+    }
+
+    vec3 col = vec3(0.02, 0.01, 0.03);
+
+    if(hit){
+      vec3 n = calcNormal(p);
+      vec3 lightDir = normalize(vec3(0.5, 1.0, 0.8));
+      vec3 lightDir2 = normalize(vec3(-0.4, 0.3, -0.6));
+      float diff = max(dot(n, lightDir), 0.0);
+      float diff2 = max(dot(n, lightDir2), 0.0);
+
+      vec3 viewDir = -rd;
+      float fresnel = pow(1.0 - max(dot(n, viewDir), 0.0), 3.0);
+
+      if(mat < 1.5){
+        vec3 glassCol = vec3(0.7, 0.85, 1.0);
+        float spec = pow(max(dot(reflect(-lightDir, n), viewDir), 0.0), 40.0);
+        col = glassCol * 0.08 + vec3(spec * 0.6);
+        col += fresnel * vec3(0.3, 0.5, 0.7) * 0.4;
+        col += vec3(0.9, 0.3, 0.05) * fresnel * 0.3;
+      }
+      else if(mat < 2.5){
+        float heat = 0.5 + 0.5*sin(p.y*0.5 + uTime*0.3);
+        vec3 lavaHot  = vec3(1.0, 0.25, 0.0);
+        vec3 lavaCool = vec3(0.9, 0.05, 0.35);
+        vec3 lavaCore = vec3(1.0, 0.8, 0.1);
+
+        col = mix(lavaCool, lavaHot, heat);
+        float core = smoothstep(0.3, 0.0, p.y - 1.0);
+        col = mix(col, lavaCore, core * 0.5);
+
+        col *= (diff * 0.6 + diff2 * 0.3 + 0.5);
+
+        float sss = pow(max(dot(-n, lightDir), 0.0), 2.0);
+        col += vec3(1.0, 0.4, 0.05) * sss * 0.6;
+
+        col += col * fresnel * 0.5;
+      }
+      else if(mat < 4.5){
+        vec3 metalCol = vec3(0.15, 0.14, 0.13);
+        float spec = pow(max(dot(reflect(-lightDir, n), viewDir), 0.0), 60.0);
+        float spec2 = pow(max(dot(reflect(-lightDir2, n), viewDir), 0.0), 40.0);
+        col = metalCol * (diff * 0.5 + diff2 * 0.2 + 0.3);
+        col += vec3(1.0, 0.95, 0.85) * spec * 0.7;
+        col += vec3(0.8, 0.85, 1.0) * spec2 * 0.3;
+        col += vec3(0.8, 0.2, 0.02) * fresnel * 0.15;
+      }
+      else if(mat < 5.5){
+        vec3 capCol = vec3(0.18, 0.17, 0.16);
+        float spec = pow(max(dot(reflect(-lightDir, n), viewDir), 0.0), 80.0);
+        col = capCol * (diff * 0.5 + diff2 * 0.2 + 0.3);
+        col += vec3(1.0, 0.95, 0.9) * spec * 0.8;
+      }
+
+      float ao = smoothstep(-0.5, 0.5, dot(n, vec3(0,1,0))) * 0.3 + 0.7;
+      col *= ao;
+    }
+
+    vec2 vc = gl_FragCoord.xy / uRes - 0.5;
+    float vig = 1.0 - dot(vc, vc) * 0.8;
+    col *= vig;
+
+    vec2 lampScreen = vec2(0.5, 0.55) * uRes;
+    float distToLamp = length(gl_FragCoord.xy - lampScreen) / uRes.y;
+    float glow = exp(-distToLamp * 4.0) * 0.15;
+    col += vec3(1.0, 0.35, 0.05) * glow;
+
+    col = col / (col + vec3(0.8));
+    col = pow(col, vec3(1.0/2.2));
+
+    gl_FragColor = vec4(col, 1.0);
+  }
+</script>
+
+<script>
+  const SCRIPT = document.createElement('script');
+  SCRIPT.src = 'https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js';
+  SCRIPT.onload = init;
+  document.head.appendChild(SCRIPT);
+
+  function init(){
+    const renderer = new THREE.WebGLRenderer({antialias: true});
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    document.body.appendChild(renderer.domElement);
+
+    const vertexShader   = document.getElementById('vtx').textContent;
+    const fragmentShader = document.getElementById('frag').textContent;
+
+    const uniforms = {
+      uRes:   {value: new THREE.Vector2(window.innerWidth, window.innerHeight)},
+      uTime:  {value: 0.0},
+      uMouse: {value: new THREE.Vector2(0.0, 0.0)}
+    };
+
+    const mat = new THREE.ShaderMaterial({
+      vertexShader,
+      fragmentShader,
+      uniforms
+    });
+
+    const geo = new THREE.PlaneGeometry(2, 2);
+    const mesh = new THREE.Mesh(geo, mat);
+    const scene = new THREE.Scene();
+    const cam = new THREE.Camera();
+    scene.add(mesh);
+
+    let mouseX = 0, mouseY = 0;
+    let targetMX = 0, targetMY = 0;
+    let dragging = false;
+    let prevX = 0, prevY = 0;
+
+    document.addEventListener('mousedown', e => {
+      dragging = true;
+      prevX = e.clientX;
+      prevY = e.clientY;
+    });
+    document.addEventListener('mousemove', e => {
+      if(dragging){
+        targetMX += (e.clientX - prevX) * 0.003;
+        targetMY += (e.clientY - prevY) * 0.003;
+        targetMY = Math.max(-0.8, Math.min(0.8, targetMY));
+        prevX = e.clientX;
+        prevY = e.clientY;
+      }
+    });
+    document.addEventListener('mouseup', () => dragging = false);
+
+    window.addEventListener('resize', () => {
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      uniforms.uRes.value.set(window.innerWidth, window.innerHeight);
+    });
+
+    const clock = new THREE.Clock();
+    function animate(){
+      requestAnimationFrame(animate);
+      const t = clock.getElapsedTime();
+
+      mouseX += (targetMX - mouseX) * 0.05;
+      mouseY += (targetMY - mouseY) * 0.05;
+
+      uniforms.uTime.value = t;
+      uniforms.uMouse.value.set(mouseX, mouseY);
+
+      renderer.render(scene, cam);
+    }
+    animate();
+  }
+</script>
+</body>
+</html>
